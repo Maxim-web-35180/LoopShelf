@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <memory>
 
 namespace shelf {
 enum class Source : int { Missing=0, Tag=1, Estimated=2, Manual=3 };
@@ -13,6 +14,7 @@ struct Signature {
 };
 struct Sample {
     std::wstring path, title, key, notes;
+    uint64_t number=0;
     Signature signature;
     double bpm=0, duration=0;
     unsigned channels=0, sampleRate=0;
@@ -28,5 +30,18 @@ std::wstring durationText(double seconds);
 std::wstring modifiedText(uint64_t fileTime);
 Sample loadCached(const std::wstring& path, Signature signature);
 void saveCached(const Sample& sample);
+uint64_t allocateSampleNumber(uint64_t minimum);
 Sample analyse(const std::wstring& path, Signature signature, const std::atomic<bool>* stop=nullptr);
+class PreviewPlayer {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+public:
+    PreviewPlayer();
+    ~PreviewPlayer();
+    bool play(const std::wstring& path,double fraction);
+    void stop();
+    void tick();
+    bool playing() const;
+    double progress() const;
+};
 }

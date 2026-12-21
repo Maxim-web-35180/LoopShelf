@@ -122,14 +122,19 @@ int wmain(int argc,wchar_t** argv) {
         NMLISTVIEW click{}; click.hdr.hwndFrom=list; click.hdr.idFrom=206; click.hdr.code=LVN_COLUMNCLICK; click.iSubItem=1;
         SendMessageW(h,WM_NOTIFY,206,reinterpret_cast<LPARAM>(&click));
         ListView_GetItemText(list,0,1,buf,128); std::printf("First BPM after sort: %ls\n",buf);
-        SetWindowTextW(GetDlgItem(h,214),L"Edited in UI");
-        SendMessageW(h,WM_COMMAND,MAKEWPARAM(215,BN_CLICKED),reinterpret_cast<LPARAM>(GetDlgItem(h,215)));
-        pump(100);
-        auto edited=shelf::loadCached(a,sig(a));
-        if(edited.notes!=L"Edited in UI") { edited=shelf::loadCached(b,sig(b)); if(edited.notes!=L"Edited in UI") return 9; }
+        auto numberedA=shelf::loadCached(a,sig(a)), numberedB=shelf::loadCached(b,sig(b));
+        if(!numberedA.number || !numberedB.number || numberedA.number==numberedB.number) return 9;
+        int order[7]{};
+        if(ListView_GetColumnOrderArray(list,7,order)!=TRUE || order[0]!=6) return 15;
+        shelf::PreviewPlayer player;
+        if(player.play(a,0.5)) {
+            pump(100); double position=player.progress(); player.stop();
+            if(position<0.49 || position>1.0) return 16;
+            std::puts("Preview seek passed.");
+        } else std::puts("Preview test skipped: no Windows audio output.");
         SetWindowTextW(GetDlgItem(h,205),L"Zed"); pump(700);
         if(ListView_GetItemCount(list)!=1) return 10;
-        std::puts("Sorting, editing, search and cache passed.");
+        std::puts("Sorting, numbering, search and cache passed.");
         if(argc>2 && wcscmp(argv[2],L"--delete")==0) {
             OleInitialize(nullptr);
             HHOOK hook=SetWindowsHookExW(WH_CBT,confirmationHook,nullptr,GetCurrentThreadId());

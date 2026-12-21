@@ -96,9 +96,11 @@ public:
 };
 
 class Editor;
+struct BrowserSession;
 class Plugin final : public IComponent, public IAudioProcessor, public IEditController {
     std::atomic<uint32> refs{1};
     IComponentHandler* handler=nullptr;
+    std::shared_ptr<BrowserSession> browserSession;
 public:
     ~Plugin() { if(handler) handler->release(); }
     tresult PLUGIN_API queryInterface(const TUID id, void** out) override {
@@ -237,6 +239,47 @@ struct BrowserState {
         if(controller) { controller->Close(); controller->Release(); controller=nullptr; }
     }
 };
+// The component owns the browser session. Editors may be destroyed and recreated
+// by the host while the component remains in the project.
+struct BrowserSession {
+    HWND parking=nullptr;
+    bool oleReady=false;
+    std::vector<std::shared_ptr<BrowserState>> browsers;
+    std::vector<shelf::sites::Site> sites;
+    int tab=0,firstSite=0;
+    bool ensureParking() {
+        if(parking && IsWindow(parking)) return true;
+        auto hr=OleInitialize(nullptr); oleReady=SUCCEEDED(hr);
+        parking=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"LoopShelf browser session",
+            WS_POPUP,0,0,960,680,nullptr,nullptr,selfModule(),nullptr);
+        if(!parking && oleReady) { OleUninitialize(); oleReady=false; }
+        return parking!=nullptr;
+    }
+    void park() {
+        for(auto& b:browsers) if(b) {
+            b->visible=false;
+            if(b->controller) {
+                b->controller->put_IsVisible(FALSE);
+                b->controller->put_ParentWindow(parking);
+            }
+            b->parent=parking;
+        }
+    }
+    void attach(HWND parent) {
+        for(auto& b:browsers) if(b) {
+            b->parent=parent;
+            if(b->controller) {
+                b->controller->put_ParentWindow(parent);
+                b->controller->NotifyParentWindowPositionChanged();
+            }
+        }
+    }
+    ~BrowserSession() {
+        for(auto& b:browsers) if(b) b->close();
+        if(parking) DestroyWindow(parking);
+        if(oleReady) OleUninitialize();
+    }
+};
 constexpr UINT kWeb=101,kLibrary=102,kBack=103,kForward=104,kHome=105,kExternal=106,
     kBandLab=113,kSettings=114,kAddSite=115,kSitePrev=116,kSiteNext=117,kSiteBase=1000,
     kImport=107,kPlay=108,kStop=109,kFolder=110,kList=111,kStatus=112;
@@ -254,14 +297,15 @@ class Editor final : public IPlugView {
     ViewRect rect{0,0,960,680};
     IPlugFrame* frame=nullptr;
     HWND window=nullptr, status=nullptr, tooltip=nullptr;
-    std::vector<std::shared_ptr<BrowserState>> browsers;
-    std::vector<shelf::sites::Site> sites;
+    std::shared_ptr<BrowserSession> session;
+    std::vector<std::shared_ptr<BrowserState>>& browsers;
+    std::vector<shelf::sites::Site>& sites;
     std::vector<HWND> siteButtons;
-    int firstSite=0;
+    int& firstSite;
     std::unique_ptr<shelf::LibraryPanel> panel;
     HFONT font=nullptr;
     HBRUSH background=nullptr;
-    int tab=0;
+    int& tab;
     bool oleReady=false;
     std::wstring folder;
     static constexpr wchar_t className[]=L"LoopShelfVstEditorWindow";
@@ -513,7 +557,9 @@ class Editor final : public IPlugView {
             auto* controllerHandler=new Controller([weak](HRESULT result,ICoreWebView2Controller* c)->HRESULT {
                 auto s=weak.lock(); if(!s || !s->alive) { if(c) c->Close(); return S_OK; }
                 if(FAILED(result) || !c) { SetWindowTextW(GetDlgItem(s->parent,kStatus),tr(L"Cannot start WebView2. Use Open in browser.",L"Не удалось запустить WebView2. Откройте сайт в браузере.")); return S_OK; }
-                c->AddRef(); s->controller=c; configureWeb(s); return S_OK;
+                c->AddRef(); s->controller=c;
+                c->put_ParentWindow(s->parent);
+                configureWeb(s); return S_OK;
             });
             auto result=env->CreateCoreWebView2Controller(b->parent,controllerHandler); controllerHandler->Release();
             if(FAILED(result)) SetWindowTextW(GetDlgItem(b->parent,kStatus),tr(L"Cannot create browser window. Use Open in browser.",L"Не удалось создать окно браузера."));
@@ -590,6 +636,7 @@ class Editor final : public IPlugView {
         window=CreateWindowExW(0,className,L"LoopShelf",WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN|WS_CLIPSIBLINGS,
             0,0,rect.getWidth(),rect.getHeight(),parent,nullptr,selfModule(),this);
         if(!window) return false;
+        session->attach(window);
         for(auto pair:std::vector<std::pair<UINT,const wchar_t*>>{{kAddSite,L"+"},{kSitePrev,L"‹"},{kSiteNext,L"›"},{kLibrary,tr(L"Library",L"Библиотека")},{kBack,tr(L"Back",L"Назад")},
             {kForward,tr(L"Forward",L"Вперёд")},{kHome,tr(L"Home",L"Главная")},{kExternal,tr(L"Open in browser",L"Открыть в браузере")},{kSettings,L""}})
             control(L"BUTTON",pair.second,WS_TABSTOP|BS_OWNERDRAW,pair.first);
@@ -610,7 +657,7 @@ class Editor final : public IPlugView {
     }
     void closeWindow() {
         if(window) shelf::settings::detach(window);
-        for(auto& browser:browsers) if(browser) { browser->close(); browser.reset(); }
+        if(window) session->park();
         panel.reset();
         if(window) {
             DestroyWindow(window); window=nullptr; status=nullptr; tooltip=nullptr;
@@ -619,9 +666,12 @@ class Editor final : public IPlugView {
         if(background) { DeleteObject(background); background=nullptr; }
         if(oleReady) { OleUninitialize(); oleReady=false; }
         PlaySoundW(nullptr,nullptr,0);
-        siteButtons.clear(); sites.clear(); browsers.clear(); firstSite=0; tab=0;
+        siteButtons.clear();
     }
 public:
+    explicit Editor(std::shared_ptr<BrowserSession> s)
+        :session(std::move(s)),browsers(session->browsers),sites(session->sites),
+         firstSite(session->firstSite),tab(session->tab) {}
     ~Editor() { closeWindow(); if(frame) frame->release(); }
     tresult PLUGIN_API queryInterface(const TUID id,void** out) override {
         if(!out) return kInvalidArgument; *out=nullptr;
@@ -633,6 +683,7 @@ public:
     tresult PLUGIN_API isPlatformTypeSupported(FIDString type) override { return type && !std::strcmp(type,kPlatformTypeHWND) ? kResultOk : kResultFalse; }
     tresult PLUGIN_API attached(void* parent,FIDString type) override {
         if(!parent || window || isPlatformTypeSupported(type)!=kResultOk) return kInvalidArgument;
+        if(!session->ensureParking()) return kInternalError;
         auto hr=OleInitialize(nullptr); oleReady=SUCCEEDED(hr);
         if(!makeWindow(static_cast<HWND>(parent))) { closeWindow(); return kInternalError; }
         return kResultOk;
@@ -656,7 +707,11 @@ public:
     }
 };
 constexpr wchar_t Editor::className[];
-IPlugView* PLUGIN_API Plugin::createView(FIDString name) { return name && !std::strcmp(name,ViewType::kEditor) ? new Editor : nullptr; }
+IPlugView* PLUGIN_API Plugin::createView(FIDString name) {
+    if(!name || std::strcmp(name,ViewType::kEditor)) return nullptr;
+    if(!browserSession) browserSession=std::make_shared<BrowserSession>();
+    return new Editor(browserSession);
+}
 
 class Factory final : public IPluginFactory2 {
     std::atomic<uint32> refs{1};
@@ -684,7 +739,7 @@ public:
         std::memcpy(p->cid,pluginId,16); p->cardinality=PClassInfo::kManyInstances;
         std::strcpy(p->category,kVstAudioEffectClass); std::strcpy(p->name,"LoopShelf");
         std::strcpy(p->subCategories,"Instrument"); std::strcpy(p->vendor,"LoopShelf");
-        std::strcpy(p->version,"0.6.0"); std::strcpy(p->sdkVersion,"VST 3.8"); return kResultOk;
+        std::strcpy(p->version,"0.7.0"); std::strcpy(p->sdkVersion,"VST 3.8"); return kResultOk;
     }
     tresult PLUGIN_API createInstance(FIDString cid,FIDString id,void** out) override {
         if(!out) return kInvalidArgument; *out=nullptr;

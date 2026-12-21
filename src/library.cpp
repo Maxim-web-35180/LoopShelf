@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <mmsystem.h>
 #include "library.h"
 #include <algorithm>
 #include <cmath>
@@ -181,11 +182,9 @@ struct Wave {
     const unsigned char* data=nullptr;
     uint64_t frames=0; unsigned rate=0,channels=0,bits=0,align=0,format=0;
     std::map<std::string,std::wstring> tags;
-    float read(uint64_t f) const {
-        if(f>=frames) return 0;
-        const auto* p=data+f*align; double sum=0;
-        unsigned count=std::min(channels,2u), bytes=bits/8;
-        for(unsigned c=0;c<count;++c,p+=bytes) {
+    float readChannel(uint64_t f,unsigned channel) const {
+        if(f>=frames || channel>=channels) return 0;
+        const auto* p=data+f*align+channel*(bits/8);
             double v=0;
             if(format==3 && bits==32) { float x; std::memcpy(&x,p,4); v=x; }
             else if(format==3 && bits==64) { double x; std::memcpy(&x,p,8); v=x; }
@@ -193,8 +192,12 @@ struct Wave {
             else if(bits==16) { int16_t x; std::memcpy(&x,p,2); v=x/32768.0; }
             else if(bits==24) { int32_t x=int32_t(p[0])|(int32_t(p[1])<<8)|(int32_t(p[2])<<16); if(x&0x800000) x|=~0xffffff; v=x/8388608.0; }
             else if(bits==32) { int32_t x; std::memcpy(&x,p,4); v=x/2147483648.0; }
-            if(std::isfinite(v)) sum+=std::clamp(v,-1.0,1.0);
-        } return static_cast<float>(sum/count);
+        return std::isfinite(v)?static_cast<float>(std::clamp(v,-1.0,1.0)):0;
+    }
+    float read(uint64_t f) const {
+        unsigned count=std::min(channels,2u); float sum=0;
+        for(unsigned c=0;c<count;++c) sum+=readChannel(f,c);
+        return count?sum/count:0;
     }
 };
 bool parseWave(const Mapped& m,Wave& w) {
@@ -389,6 +392,7 @@ Sample loadCached(const std::wstring& path,Signature sig) {
         p=e+1;
     }
     if(unescape(kv["path"])!=path) return s;
+    s.number=number(kv["number"]);
     bool sameSig=number(kv["size"])==sig.size && number(kv["stamp"])==sig.modified;
     s.titleManual=kv["titleManual"]=="1"; s.notesManual=kv["notesManual"]=="1";
     if(sameSig || s.titleManual) s.title=unescape(kv["title"]);
@@ -406,7 +410,7 @@ Sample loadCached(const std::wstring& path,Signature sig) {
 }
 void saveCached(const Sample& s) {
     auto p=cachePath(s.path); if(p.empty()) return;
-    std::string b="path="+escape(s.path)+"\nsize="+std::to_string(s.signature.size)+"\nstamp="+std::to_string(s.signature.modified)
+    std::string b="path="+escape(s.path)+"\nnumber="+std::to_string(s.number)+"\nsize="+std::to_string(s.signature.size)+"\nstamp="+std::to_string(s.signature.modified)
       +"\ntitle="+escape(s.title)+"\nnotes="+escape(s.notes)+"\nkey="+escape(s.key)
       +"\ntitleManual="+(s.titleManual?"1":"0")+"\nnotesManual="+(s.notesManual?"1":"0")
       +"\nbpmMilli="+std::to_string(static_cast<uint64_t>(std::max(0.0,s.bpm)*1000+0.5))
@@ -420,6 +424,21 @@ void saveCached(const Sample& s) {
     DWORD written=0; BOOL ok=WriteFile(f,b.data(),static_cast<DWORD>(b.size()),&written,nullptr); CloseHandle(f);
     if(ok && written==b.size()) { if(MoveFileExW(tmp.c_str(),p.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) return; }
     DeleteFileW(tmp.c_str());
+}
+uint64_t allocateSampleNumber(uint64_t minimum) {
+    wchar_t root[32768]{}; DWORD n=GetEnvironmentVariableW(L"LOCALAPPDATA",root,32768);
+    if(!n || n>=32768) return minimum+1;
+    std::wstring dir=std::wstring(root)+L"\\LoopShelf"; CreateDirectoryW(dir.c_str(),nullptr);
+    auto file=dir+L"\\sample-index.ini";
+    HANDLE mutex=CreateMutexW(nullptr,FALSE,L"Local\\LoopShelfSampleIndex");
+    if(!mutex) return minimum+1;
+    DWORD wait=WaitForSingleObject(mutex,2000);
+    if(wait!=WAIT_OBJECT_0 && wait!=WAIT_ABANDONED) { CloseHandle(mutex); return minimum+1; }
+    wchar_t value[32]{}; GetPrivateProfileStringW(L"Index",L"Last",L"0",value,32,file.c_str());
+    uint64_t last=_wcstoui64(value,nullptr,10);
+    uint64_t next=std::max(last,minimum)+1;
+    auto text=std::to_wstring(next); WritePrivateProfileStringW(L"Index",L"Last",text.c_str(),file.c_str());
+    ReleaseMutex(mutex); CloseHandle(mutex); return next;
 }
 Sample analyse(const std::wstring& path,Signature sig,const std::atomic<bool>* stop) {
     Sample s; s.path=path; s.signature=sig; s.title=displayName(path);
@@ -446,5 +465,98 @@ Sample analyse(const std::wstring& path,Signature sig,const std::atomic<bool>* s
         s.peaks[bin]=static_cast<unsigned char>(std::clamp(peak,0.0f,1.0f)*255);
     }
     estimate(w,s,stop); s.analysed=!(stop && *stop); return s;
+}
+struct PreviewPlayer::Impl {
+    struct Buffer {
+        WAVEHDR header{};
+        std::vector<int16_t> pcm;
+        bool prepared=false, queued=false;
+    };
+    std::unique_ptr<Mapped> file;
+    Wave wave;
+    HWAVEOUT output=nullptr;
+    std::array<Buffer,3> buffers;
+    uint64_t first=0, next=0, cursor=0;
+    unsigned channels=0;
+    bool running=false;
+    static constexpr unsigned blockFrames=2048;
+
+    void close() {
+        running=false;
+        if(output) {
+            waveOutReset(output);
+            for(auto& b:buffers) {
+                if(b.prepared) waveOutUnprepareHeader(output,&b.header,sizeof(b.header));
+                b.prepared=false; b.queued=false; b.header={};
+            }
+            waveOutClose(output); output=nullptr;
+        }
+    }
+    void reset() {
+        close(); file.reset(); wave=Wave{}; first=next=cursor=0; channels=0;
+    }
+    bool queue(Buffer& b) {
+        if(next>=wave.frames) return true;
+        unsigned count=static_cast<unsigned>(std::min<uint64_t>(blockFrames,wave.frames-next));
+        for(unsigned i=0;i<count;++i) for(unsigned c=0;c<channels;++c) {
+            // Fold additional channels into the first stereo pair for preview.
+            b.pcm[i*channels+c]=static_cast<int16_t>(std::clamp(
+                wave.readChannel(next+i,c)*32767.0f,-32768.0f,32767.0f));
+        }
+        b.header.dwBufferLength=count*channels*sizeof(int16_t);
+        b.header.dwFlags &= ~WHDR_DONE;
+        if(waveOutWrite(output,&b.header,sizeof(b.header))!=MMSYSERR_NOERROR) return false;
+        b.queued=true; next+=count; return true;
+    }
+    double position() const {
+        if(!wave.frames) return 0;
+        uint64_t frame=cursor;
+        if(output && running) {
+            MMTIME t{}; t.wType=TIME_SAMPLES;
+            if(waveOutGetPosition(output,&t,sizeof(t))==MMSYSERR_NOERROR) {
+                if(t.wType==TIME_SAMPLES) frame=first+t.u.sample;
+                else if(t.wType==TIME_MS) frame=first+uint64_t(t.u.ms)*wave.rate/1000;
+            }
+        }
+        return double(std::min(frame,wave.frames))/double(wave.frames);
+    }
+};
+PreviewPlayer::PreviewPlayer():impl(std::make_unique<Impl>()) {}
+PreviewPlayer::~PreviewPlayer() { impl->reset(); }
+void PreviewPlayer::stop() { impl->reset(); }
+bool PreviewPlayer::playing() const { return impl->running; }
+double PreviewPlayer::progress() const { return impl->position(); }
+bool PreviewPlayer::play(const std::wstring& path,double fraction) {
+    auto& p=*impl; p.reset();
+    p.file=std::make_unique<Mapped>(path);
+    if(!parseWave(*p.file,p.wave) || !p.wave.frames) { p.reset(); return false; }
+    p.channels=std::min(p.wave.channels,2u);
+    WAVEFORMATEX fmt{}; fmt.wFormatTag=WAVE_FORMAT_PCM; fmt.nChannels=static_cast<WORD>(p.channels);
+    fmt.nSamplesPerSec=p.wave.rate; fmt.wBitsPerSample=16;
+    fmt.nBlockAlign=fmt.nChannels*2; fmt.nAvgBytesPerSec=fmt.nSamplesPerSec*fmt.nBlockAlign;
+    if(waveOutOpen(&p.output,WAVE_MAPPER,&fmt,0,0,CALLBACK_NULL)!=MMSYSERR_NOERROR) { p.reset(); return false; }
+    fraction=std::clamp(fraction,0.0,1.0);
+    p.first=p.next=p.cursor=std::min(p.wave.frames-1,static_cast<uint64_t>(fraction*p.wave.frames));
+    for(auto& b:p.buffers) {
+        b.pcm.resize(Impl::blockFrames*p.channels);
+        b.header={}; b.header.lpData=reinterpret_cast<LPSTR>(b.pcm.data());
+        b.header.dwBufferLength=static_cast<DWORD>(b.pcm.size()*sizeof(int16_t));
+        if(waveOutPrepareHeader(p.output,&b.header,sizeof(b.header))!=MMSYSERR_NOERROR) { p.reset(); return false; }
+        b.prepared=true;
+        if(!p.queue(b)) { p.reset(); return false; }
+    }
+    p.running=true; return true;
+}
+void PreviewPlayer::tick() {
+    auto& p=*impl; if(!p.running) return;
+    bool queued=false;
+    for(auto& b:p.buffers) {
+        if(b.queued && (b.header.dwFlags & WHDR_DONE)) b.queued=false;
+        if(!b.queued && p.next<p.wave.frames && !p.queue(b)) {
+            p.cursor=static_cast<uint64_t>(p.position()*p.wave.frames); p.close(); return;
+        }
+        queued=queued || b.queued;
+    }
+    if(!queued) { p.cursor=p.wave.frames; p.close(); }
 }
 } // namespace shelf

@@ -73,9 +73,9 @@ enum : UINT {
 const wchar_t* panelClass=L"LoopShelfLibraryPanel";
 using settings::tr;
 const wchar_t* columnName(int i) {
-    const wchar_t* en[]={L"Sample",L"BPM",L"Key",L"Length",L"Modified",L"Notes"};
-    const wchar_t* ru[]={L"Семпл",L"BPM",L"Тональность",L"Длина",L"Изменён",L"Заметки"};
-    return i>=0 && i<6 ? tr(en[i],ru[i]) : L"";
+    const wchar_t* en[]={L"Sample",L"BPM",L"Key",L"Length",L"Modified",L"Notes",L"#"};
+    const wchar_t* ru[]={L"Семпл",L"BPM",L"Тональность",L"Длина",L"Изменён",L"Заметки",L"№"};
+    return i>=0 && i<7 ? tr(en[i],ru[i]) : L"";
 }
 int keyOrder(const std::wstring& key) {
     if(key.empty()) return -1;
@@ -137,14 +137,18 @@ struct LibraryPanel::Impl {
     std::map<std::wstring,Signature> pending;
     std::vector<std::wstring> visible;
     Worker worker;
-    int sortColumn=0,hoverColumn=-1; bool ascending=true,building=false,shown=false,needsRebuild=false;
+    PreviewPlayer preview;
+    std::wstring previewPath;
+    double previewPosition=0;
+    bool waveDragging=false;
+    int sortColumn=6,hoverColumn=-1; bool ascending=true,building=false,shown=false,needsRebuild=false;
     int ticks=0; ULONGLONG searchChanged=0,lastRebuild=0;
     POINT mouseDown{}; bool pressed=false;
 
     Impl(HWND parent,HINSTANCE mod,std::wstring dir,std::function<void(const std::wstring&)> d)
         :instance(mod),folder(std::move(dir)),drag(std::move(d)) {
         bgBrush=CreateSolidBrush(theme::bg); fieldBrush=CreateSolidBrush(theme::field); panelBrush=CreateSolidBrush(theme::panel);
-        normal=CreateFontW(-15,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+        normal=CreateFontW(-16,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
         small=CreateFontW(-13,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
         heading=CreateFontW(-21,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
         INITCOMMONCONTROLSEX common{sizeof(INITCOMMONCONTROLSEX),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};
@@ -156,6 +160,7 @@ struct LibraryPanel::Impl {
             0,0,100,100,parent,nullptr,instance,this);
     }
     ~Impl() {
+        preview.stop();
         worker.stop();
         if(window) DestroyWindow(window);
         if(rowImages) ImageList_Destroy(rowImages);
@@ -185,19 +190,21 @@ struct LibraryPanel::Impl {
             ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);
             ListView_SetBkColor(list,theme::row); ListView_SetTextBkColor(list,theme::row); ListView_SetTextColor(list,theme::text);
             SetWindowTheme(list,L"",L"");
-            rowImages=ImageList_Create(1,34,ILC_COLOR32,1,1);
+            rowImages=ImageList_Create(1,40,ILC_COLOR32,1,1);
             if(rowImages) ListView_SetImageList(list,rowImages,LVSIL_SMALL);
-            const int widths[]={260,68,108,76,142,120};
-            for(int i=0;i<6;++i) {
+            const int widths[]={260,68,108,76,142,120,54};
+            for(int i=0;i<7;++i) {
                 LVCOLUMNW col{}; col.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_FMT; col.pszText=const_cast<wchar_t*>(columnName(i));
                 col.cx=widths[i]; col.fmt=LVCFMT_LEFT; ListView_InsertColumn(list,i,&col);
             }
+            int order[]={6,0,1,2,3,4,5}; ListView_SetColumnOrderArray(list,7,order);
             header=ListView_GetHeader(list);
             if(header) SetWindowTheme(header,L"",L"");
             if(header) SetWindowSubclass(header,headerProc,1,reinterpret_cast<DWORD_PTR>(this));
             SetWindowSubclass(list,listProc,1,reinterpret_cast<DWORD_PTR>(this));
         }
-        control(L"STATIC",L"",SS_OWNERDRAW,Waveform);
+        auto wave=control(L"STATIC",L"",SS_OWNERDRAW|SS_NOTIFY,Waveform);
+        if(wave) SetWindowSubclass(wave,waveProc,1,reinterpret_cast<DWORD_PTR>(this));
         control(L"STATIC",tr(L"Sample details",L"Информация о семпле"),SS_LEFT|SS_NOPREFIX,DetailTitle,normal);
         control(L"STATIC",L"BPM",SS_LEFT|SS_CENTERIMAGE,BpmLabel,small);
         control(L"STATIC",L"",SS_LEFT|SS_CENTERIMAGE,BpmEdit,normal);
@@ -209,7 +216,7 @@ struct LibraryPanel::Impl {
         control(L"STATIC",L"",SS_LEFT|SS_NOPREFIX,Footer,small);
         footer(tr(L"Select a sample. Drag a row into FL Studio.",L"Выберите семпл. Перетащите строку в FL Studio."));
         updateSortLabels();
-        layout(); SetTimer(window,1,250,nullptr);
+        layout(); SetTimer(window,1,250,nullptr); SetTimer(window,2,30,nullptr);
     }
     void layout() {
         if(!window) return; RECT r{}; GetClientRect(window,&r); int w=r.right,h=r.bottom;
@@ -230,7 +237,7 @@ struct LibraryPanel::Impl {
         place(DetailHint,x,detail+122,w-x-24,22);
         place(Footer,12,h-25,w-24,20);
         if(list) {
-            int fixed=68+108+76+142+120;
+            int fixed=54+68+108+76+142+120;
             ListView_SetColumnWidth(list,0,std::max(160,w-24-fixed-18));
         }
         InvalidateRect(window,nullptr,TRUE);
@@ -252,6 +259,7 @@ struct LibraryPanel::Impl {
             case 3: return durationText(s.duration);
             case 4: return modifiedText(s.signature.modified);
             case 5: return s.notes;
+            case 6: return s.number?std::to_wstring(s.number):L"—";
             default: return {};
         }
     }
@@ -260,6 +268,7 @@ struct LibraryPanel::Impl {
         auto missing=[](bool x,bool y) { return x==y?0:x?1:-1; };
         int v=0, m=0;
         switch(sortColumn) {
+            case 6: m=missing(!a.number,!b.number); v=a.number<b.number?-1:a.number>b.number?1:0; break;
             case 1: m=missing(a.bpm<=0,b.bpm<=0); v=numeric(a.bpm,b.bpm); break;
             case 2: {
                 int x=keyOrder(a.key),y=keyOrder(b.key);
@@ -312,7 +321,7 @@ struct LibraryPanel::Impl {
         if(list) {
             ListView_SetBkColor(list,theme::row); ListView_SetTextBkColor(list,theme::row);
             ListView_SetTextColor(list,theme::text);
-            for(int i=0;i<6;++i) {
+            for(int i=0;i<7;++i) {
                 LVCOLUMNW col{}; col.mask=LVCF_TEXT; col.pszText=const_cast<wchar_t*>(columnName(i));
                 ListView_SetColumn(list,i,&col);
             }
@@ -322,21 +331,24 @@ struct LibraryPanel::Impl {
         RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);
     }
     void chooseSort(int col,bool toggle) {
-        if(col<0 || col>=6) return;
+        if(col<0 || col>=7) return;
         if(col==sortColumn && toggle) ascending=!ascending;
         else if(col!=sortColumn) { sortColumn=col; ascending=col!=4; }
         updateSortLabels(); rebuild();
     }
     void sortPopup() {
         HMENU menu=CreatePopupMenu(); if(!menu) return;
-        for(int i=0;i<6;++i) AppendMenuW(menu,MF_STRING|(i==sortColumn?MF_CHECKED:0),500+i,columnName(i));
+        for(int i:{6,0,1,2,3,4,5}) AppendMenuW(menu,MF_STRING|(i==sortColumn?MF_CHECKED:0),500+i,columnName(i));
         RECT r{}; GetWindowRect(child(SortMenu),&r);
         int cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_LEFTALIGN|TPM_TOPALIGN,r.left,r.bottom,0,window,nullptr);
         DestroyMenu(menu);
-        if(cmd>=500 && cmd<506) chooseSort(cmd-500,false);
+        if(cmd>=500 && cmd<507) chooseSort(cmd-500,false);
     }
     void fillDetails() {
         auto it=samples.find(active); bool has=it!=samples.end();
+        if(previewPath!=active) {
+            preview.stop(); previewPath=active; previewPosition=0; waveDragging=false;
+        }
         for(UINT id:{Reanalyse,Play,DeleteSample}) EnableWindow(child(id),has);
         if(has) {
             const auto& s=it->second;
@@ -372,7 +384,7 @@ struct LibraryPanel::Impl {
             auto& s=samples.at(visible[i]); auto title=cell(s,0);
             LVITEMW item{}; item.mask=LVIF_TEXT; item.iItem=static_cast<int>(i); item.pszText=const_cast<wchar_t*>(title.c_str());
             int row=ListView_InsertItem(list,&item); if(row<0) continue;
-            for(int col=1;col<6;++col) { auto value=cell(s,col); ListView_SetItemText(list,row,col,const_cast<wchar_t*>(value.c_str())); }
+            for(int col=1;col<7;++col) { auto value=cell(s,col); ListView_SetItemText(list,row,col,const_cast<wchar_t*>(value.c_str())); }
             if(visible[i]==active) selected=row;
         }
         if(selected<0 && !visible.empty()) selected=0;
@@ -405,6 +417,19 @@ struct LibraryPanel::Impl {
                 if(!samples[path].analysed) enqueue(samples[path]);
             } while(FindNextFileW(h,&d)); FindClose(h);
         } else if(GetLastError()!=ERROR_FILE_NOT_FOUND) return;
+        uint64_t highest=0;
+        for(const auto& entry:samples) highest=std::max(highest,entry.second.number);
+        std::vector<std::pair<uint64_t,std::wstring>> unnumbered;
+        for(const auto& entry:samples) if(!entry.second.number) {
+            WIN32_FILE_ATTRIBUTE_DATA attrs{}; GetFileAttributesExW(entry.first.c_str(),GetFileExInfoStandard,&attrs);
+            uint64_t created=(uint64_t(attrs.ftCreationTime.dwHighDateTime)<<32)|attrs.ftCreationTime.dwLowDateTime;
+            unnumbered.emplace_back(created,entry.first);
+        }
+        std::sort(unnumbered.begin(),unnumbered.end());
+        for(const auto& entry:unnumbered) {
+            auto& s=samples.at(entry.second); s.number=allocateSampleNumber(highest);
+            highest=s.number; saveCached(s); changed=true;
+        }
         for(auto it=samples.begin();it!=samples.end();) {
             if(!seen.count(it->first)) {
                 if(active==it->first) active.clear();
@@ -421,6 +446,7 @@ struct LibraryPanel::Impl {
             auto it=samples.find(result.path);
             if(it==samples.end() || it->second.signature!=result.signature || !result.analysed) continue;
             auto& current=it->second;
+            result.number=current.number;
             if(current.titleManual) { result.title=current.title; result.titleManual=true; }
             if(current.notesManual) { result.notes=current.notes; result.notesManual=true; }
             if(current.bpmSource==Source::Manual) { result.bpm=current.bpm; result.bpmSource=Source::Manual; }
@@ -443,10 +469,17 @@ struct LibraryPanel::Impl {
         else while(*next) { std::wstring name=next; copy(first+L"\\"+name); next+=name.size()+1; }
         scan(); footer(std::wstring(tr(L"Imported WAV files: ",L"Импортировано WAV: "))+std::to_wstring(count));
     }
+    void invalidateWave() { if(auto h=child(Waveform)) InvalidateRect(h,nullptr,FALSE); }
+    void stopPreview() {
+        preview.stop(); previewPosition=0; waveDragging=false; invalidateWave();
+    }
     void play() {
-        if(active.empty()) return;
-        if(PlaySoundW(active.c_str(),nullptr,SND_FILENAME|SND_ASYNC|SND_NODEFAULT)) footer(std::wstring(tr(L"Playing: ",L"Сейчас играет "))+samples.at(active).title);
+        if(active.empty() || !samples.count(active)) return;
+        if(previewPath!=active) { previewPath=active; previewPosition=0; }
+        if(previewPosition>=0.999) previewPosition=0;
+        if(preview.play(active,previewPosition)) footer(std::wstring(tr(L"Playing: ",L"Сейчас играет "))+samples.at(active).title);
         else footer(tr(L"Windows could not play this WAV file.",L"Не удалось воспроизвести WAV."));
+        invalidateWave();
     }
     void deleteSample() {
         const auto path=selectedPath();
@@ -465,7 +498,7 @@ struct LibraryPanel::Impl {
         if(actual!=expected || (data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)) {
             scan(); footer(tr(L"The file changed. Select it again before deleting.",L"Файл изменился. Выберите его заново.")); return;
         }
-        PlaySoundW(nullptr,nullptr,0);
+        stopPreview();
         IFileOperation* operation=nullptr;
         IShellItem* item=nullptr;
         HRESULT hr=CoCreateInstance(CLSID_FileOperation,nullptr,CLSCTX_INPROC_SERVER,IID_IFileOperation,reinterpret_cast<void**>(&operation));
@@ -510,17 +543,44 @@ struct LibraryPanel::Impl {
             int amp=static_cast<int>(std::sqrt(double(peaks[i])/peak)*half);
             if(amp>0) { RECT bar{x,mid-amp,x+std::max(1,width/static_cast<int>(peaks.size())-1),mid+amp}; theme::fill(dc,bar,theme::accent); }
         }
+        if(previewPath==active) {
+            int x=r.left+5+static_cast<int>(std::clamp(previewPosition,0.0,1.0)*width);
+            RECT head{x-1,r.top+3,x+1,r.bottom-3}; theme::fill(dc,head,theme::text);
+        }
+    }
+    void seekFromMouse(HWND h,LPARAM l) {
+        RECT r{}; GetClientRect(h,&r);
+        previewPath=active;
+        previewPosition=std::clamp(double(GET_X_LPARAM(l)-5)/std::max(1L,r.right-10),0.0,1.0);
+        invalidateWave();
+    }
+    static LRESULT CALLBACK waveProc(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR data) {
+        auto* self=reinterpret_cast<Impl*>(data);
+        if(m==WM_NCDESTROY) { RemoveWindowSubclass(h,waveProc,id); return DefSubclassProc(h,m,w,l); }
+        if(!self) return DefSubclassProc(h,m,w,l);
+        if(m==WM_SETCURSOR) { SetCursor(LoadCursorW(nullptr,IDC_HAND)); return TRUE; }
+        if(m==WM_LBUTTONDOWN && self->samples.count(self->active)) {
+            self->preview.stop(); self->waveDragging=true; SetCapture(h); self->seekFromMouse(h,l); return 0;
+        }
+        if(m==WM_MOUSEMOVE && self->waveDragging) { self->seekFromMouse(h,l); return 0; }
+        if(m==WM_LBUTTONUP && self->waveDragging) {
+            self->seekFromMouse(h,l); self->waveDragging=false;
+            if(GetCapture()==h) ReleaseCapture();
+            self->play(); return 0;
+        }
+        if(m==WM_CAPTURECHANGED) self->waveDragging=false;
+        return DefSubclassProc(h,m,w,l);
     }
     void drawCell(NMLVCUSTOMDRAW* d) {
         int row=static_cast<int>(d->nmcd.dwItemSpec), col=d->iSubItem;
-        if(row<0 || static_cast<size_t>(row)>=visible.size() || col<0 || col>=6) return;
+        if(row<0 || static_cast<size_t>(row)>=visible.size() || col<0 || col>=7) return;
         RECT rr{}; if(!ListView_GetItemRect(list,row,&rr,LVIR_BOUNDS)) return;
         RECT hr{}; if(!Header_GetItemRect(header,col,&hr)) return;
         MapWindowPoints(header,list,reinterpret_cast<POINT*>(&hr),2);
         RECT r{hr.left,rr.top,hr.right,rr.bottom};
         bool sel=(ListView_GetItemState(list,row,LVIS_SELECTED)&LVIS_SELECTED)!=0;
         theme::fill(d->nmcd.hdc,r,sel?theme::selected:(row%2?theme::alternate:theme::row));
-        if(sel && col==0) { RECT stripe{r.left,r.top,r.left+3,r.bottom}; theme::fill(d->nmcd.hdc,stripe,theme::accent); }
+        if(sel && col==6) { RECT stripe{r.left,r.top,r.left+3,r.bottom}; theme::fill(d->nmcd.hdc,stripe,theme::accent); }
         const auto& s=samples.at(visible[row]); auto value=cell(s,col);
         RECT t=r; t.left+=col==0?10:7; t.right-=6;
         auto old=SelectObject(d->nmcd.hdc,normal);
@@ -575,7 +635,8 @@ struct LibraryPanel::Impl {
         if(m==WM_MOUSEMOVE && self->pressed && (w&MK_LBUTTON) &&
           (std::abs(GET_X_LPARAM(l)-self->mouseDown.x)>=GetSystemMetrics(SM_CXDRAG) ||
            std::abs(GET_Y_LPARAM(l)-self->mouseDown.y)>=GetSystemMetrics(SM_CYDRAG))) {
-            self->pressed=false; auto path=self->selectedPath(); if(!path.empty()) self->drag(path); return 0;
+            self->pressed=false; auto path=self->selectedPath();
+            if(!path.empty()) { self->stopPreview(); self->drag(path); } return 0;
         }
         return DefSubclassProc(h,m,w,l);
     }
@@ -590,7 +651,7 @@ struct LibraryPanel::Impl {
             }
         } else if(n->code==LVN_COLUMNCLICK) {
             auto* v=reinterpret_cast<NMLISTVIEW*>(n);
-            if(v->iSubItem>=0 && v->iSubItem<6) {
+            if(v->iSubItem>=0 && v->iSubItem<7) {
                 chooseSort(v->iSubItem,true);
             }
         } else if(n->code==LVN_ITEMCHANGED && !building) {
@@ -631,7 +692,7 @@ struct LibraryPanel::Impl {
                 if(code==BN_CLICKED) switch(id) {
                     case Import: importFiles(); break;
                     case Play: play(); break;
-                    case Stop: PlaySoundW(nullptr,nullptr,0); footer(tr(L"Stopped.",L"Остановлено.")); break;
+                    case Stop: stopPreview(); footer(tr(L"Stopped.",L"Остановлено.")); break;
                     case Folder: if(!folder.empty()) ShellExecuteW(window,L"open",folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL); break;
                     case SortMenu: sortPopup(); break;
                     case SortDirection: chooseSort(sortColumn,true); break;
@@ -641,6 +702,12 @@ struct LibraryPanel::Impl {
                 return 0;
             }
             case WM_TIMER:
+                if(w==2) {
+                    if(preview.playing() && !waveDragging) {
+                        preview.tick(); previewPosition=preview.progress(); invalidateWave();
+                    }
+                    return 0;
+                }
                 if(w==1) {
                     drain();
                     if(searchChanged && GetTickCount64()-searchChanged>=300) {
@@ -650,7 +717,7 @@ struct LibraryPanel::Impl {
                     if(shown && ++ticks%6==0) scan();
                     return 0;
                 } break;
-            case WM_DESTROY: KillTimer(window,1); return 0;
+            case WM_DESTROY: KillTimer(window,1); KillTimer(window,2); return 0;
         }
         return DefWindowProcW(window,m,w,l);
     }
@@ -669,7 +736,7 @@ struct LibraryPanel::Impl {
         if(!window) return;
         shown=visibleNow; ShowWindow(window,visibleNow?SW_SHOW:SW_HIDE);
         if(visibleNow) { scan(); if(needsRebuild) rebuild(); fillDetails(); }
-        else PlaySoundW(nullptr,nullptr,0);
+        else stopPreview();
     }
 };
 
