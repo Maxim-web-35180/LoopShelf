@@ -111,7 +111,9 @@ int wmain(int argc,wchar_t** argv) {
     HWND parent=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"Test",WS_POPUP|WS_VISIBLE,-20000,-20000,980,690,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
     if(!parent) return 6;
     {
-        shelf::LibraryPanel panel(parent,GetModuleHandleW(nullptr),folder,[](const std::wstring&){});
+        std::vector<std::wstring> dragged;
+        shelf::LibraryPanel panel(parent,GetModuleHandleW(nullptr),folder,
+            [&](const std::vector<std::wstring>& paths){dragged=paths;});
         HWND h=panel.handle(); if(!h) return 7;
         MoveWindow(h,0,0,960,640,FALSE); panel.show(true); pump(2500);
         capture(h,root+L"\\library.bmp");
@@ -122,6 +124,16 @@ int wmain(int argc,wchar_t** argv) {
         NMLISTVIEW click{}; click.hdr.hwndFrom=list; click.hdr.idFrom=206; click.hdr.code=LVN_COLUMNCLICK; click.iSubItem=1;
         SendMessageW(h,WM_NOTIFY,206,reinterpret_cast<LPARAM>(&click));
         ListView_GetItemText(list,0,1,buf,128); std::printf("First BPM after sort: %ls\n",buf);
+        ListView_SetItemState(list,-1,LVIS_SELECTED,LVIS_SELECTED);
+        RECT row{}; if(!ListView_GetItemRect(list,0,&row,LVIR_BOUNDS)) return 17;
+        LPARAM point=MAKELPARAM(row.left+20,(row.top+row.bottom)/2);
+        SendMessageW(list,WM_LBUTTONDOWN,MK_LBUTTON,point);
+        SendMessageW(list,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(row.left+60,(row.top+row.bottom)/2+10));
+        if(GetCapture()==list) ReleaseCapture();
+        if(dragged.size()!=2 || dragged[0]==dragged[1]) return 18;
+        SendMessageW(h,WM_NOTIFY,206,reinterpret_cast<LPARAM>(&click));
+        if(ListView_GetSelectedCount(list)!=2) return 19;
+        std::puts("Multi-file drag and selection after sorting passed.");
         auto numberedA=shelf::loadCached(a,sig(a)), numberedB=shelf::loadCached(b,sig(b));
         if(!numberedA.number || !numberedB.number || numberedA.number==numberedB.number) return 9;
         int order[7]{};

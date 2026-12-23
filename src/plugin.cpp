@@ -187,9 +187,9 @@ public:
     HRESULT STDMETHODCALLTYPE Clone(IEnumFORMATETC** p) override { if(!p) return E_POINTER; *p=new FormatEnum(done); return S_OK; }
 };
 class FileData final : public IDataObject, public IDropSource {
-    std::atomic<ULONG> refs{1}; std::wstring path;
+    std::atomic<ULONG> refs{1}; std::vector<std::wstring> paths;
 public:
-    explicit FileData(std::wstring p):path(std::move(p)) {}
+    explicit FileData(std::vector<std::wstring> p):paths(std::move(p)) {}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** p) override {
         if(!p) return E_POINTER; *p=nullptr;
         if(IsEqualIID(id,IID_IUnknown)||IsEqualIID(id,IID_IDataObject)) *p=static_cast<IDataObject*>(this);
@@ -204,11 +204,18 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetData(FORMATETC* f,STGMEDIUM* m) override {
         if(!m) return E_POINTER; auto hr=QueryGetData(f); if(FAILED(hr)) return hr;
-        SIZE_T bytes=sizeof(DROPFILES)+(path.size()+2)*sizeof(wchar_t);
+        if(paths.empty()) return E_INVALIDARG;
+        SIZE_T chars=1;
+        for(const auto& path:paths) chars+=path.size()+1;
+        SIZE_T bytes=sizeof(DROPFILES)+chars*sizeof(wchar_t);
         HGLOBAL h=GlobalAlloc(GMEM_MOVEABLE|GMEM_ZEROINIT,bytes); if(!h) return E_OUTOFMEMORY;
         auto* d=static_cast<DROPFILES*>(GlobalLock(h)); if(!d) { GlobalFree(h); return E_OUTOFMEMORY; }
         d->pFiles=sizeof(DROPFILES); d->fWide=TRUE;
-        std::memcpy(reinterpret_cast<char*>(d)+sizeof(DROPFILES),path.c_str(),(path.size()+1)*sizeof(wchar_t));
+        auto* dest=reinterpret_cast<wchar_t*>(reinterpret_cast<char*>(d)+sizeof(DROPFILES));
+        for(const auto& path:paths) {
+            std::memcpy(dest,path.c_str(),(path.size()+1)*sizeof(wchar_t));
+            dest+=path.size()+1;
+        }
         GlobalUnlock(h); m->tymed=TYMED_HGLOBAL; m->hGlobal=h; m->pUnkForRelease=nullptr; return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*,STGMEDIUM*) override { return E_NOTIMPL; }
@@ -472,10 +479,10 @@ class Editor final : public IPlugView {
         }
         layout();
     }
-    void dragPath(const std::wstring& p) {
-        if(p.empty() || !oleReady) return;
+    void dragPaths(const std::vector<std::wstring>& paths) {
+        if(paths.empty() || !oleReady) return;
         PlaySoundW(nullptr,nullptr,0);
-        auto* data=new FileData(p); DWORD effect=0; ReleaseCapture();
+        auto* data=new FileData(paths); DWORD effect=0; ReleaseCapture();
         DoDragDrop(static_cast<IDataObject*>(data),static_cast<IDropSource*>(data),DROPEFFECT_COPY,&effect);
         data->Release();
     }
@@ -651,7 +658,8 @@ class Editor final : public IPlugView {
         }
         status=control(L"STATIC",L"",SS_LEFT|SS_NOPREFIX,kStatus);
         folder=libraryFolder();
-        panel=std::make_unique<shelf::LibraryPanel>(window,selfModule(),folder,[this](const std::wstring& p){dragPath(p);});
+        panel=std::make_unique<shelf::LibraryPanel>(window,selfModule(),folder,
+            [this](const std::vector<std::wstring>& paths){dragPaths(paths);});
         shelf::settings::attach(window);
         syncSites(); return true;
     }
@@ -739,7 +747,7 @@ public:
         std::memcpy(p->cid,pluginId,16); p->cardinality=PClassInfo::kManyInstances;
         std::strcpy(p->category,kVstAudioEffectClass); std::strcpy(p->name,"LoopShelf");
         std::strcpy(p->subCategories,"Instrument"); std::strcpy(p->vendor,"LoopShelf");
-        std::strcpy(p->version,"0.7.0"); std::strcpy(p->sdkVersion,"VST 3.8"); return kResultOk;
+        std::strcpy(p->version,"0.8.0"); std::strcpy(p->sdkVersion,"VST 3.8"); return kResultOk;
     }
     tresult PLUGIN_API createInstance(FIDString cid,FIDString id,void** out) override {
         if(!out) return kInvalidArgument; *out=nullptr;

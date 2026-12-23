@@ -8,19 +8,19 @@ LoopShelf is a Windows VST3 sample browser and library for FL Studio and other V
 
 - Embedded Looperman and BandLab Sounds tabs using Microsoft Edge WebView2.
 - Add and remove your own website tabs using the **+** button.
-- Import WAV files, preview samples, and drag them into the Playlist or a sampler.
+- Import WAV files, preview samples, and drag one or multiple selected samples into the Playlist or a sampler. Use Ctrl, Shift, or Ctrl+A to select rows.
 - Sort the library by persistent sample number, name, BPM, musical key, duration, modification date, or notes.
 - Preview a sample from any position by clicking or dragging its waveform. Preview audio uses the Windows output device.
 - Browser tabs retain their pages and filters when the editor closes and reopens during the plugin instance's lifetime.
 - View BPM and key from WAV metadata or audio analysis. Estimated values are marked with `~`.
-- Remove samples through the Windows Recycle Bin after confirmation.
+- Remove one selected sample through the Windows Recycle Bin after confirmation.
 - Switch between English and Russian and choose an interface colour.
 
 Website availability, downloads, account requirements, and licensing are controlled by each website. Use samples according to their respective terms. LoopShelf does not include or redistribute sample audio.
 
 ## Install
 
-1. Download `dist/LoopShelf-v0.7-Windows-x64.zip` and extract it.
+1. Download `dist/LoopShelf-v0.8-Windows-x64.zip` and extract it.
 2. Close your DAW and copy the `LoopShelf.vst3` folder into `C:\Program Files\Common Files\VST3\` or your configured VST3 folder.
 3. Open FL Studio and scan for plugins if needed.
 

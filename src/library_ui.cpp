@@ -132,7 +132,7 @@ struct LibraryPanel::Impl {
     HBRUSH bgBrush=nullptr,fieldBrush=nullptr,panelBrush=nullptr;
     HIMAGELIST rowImages=nullptr;
     std::wstring folder,active,query;
-    std::function<void(const std::wstring&)> drag;
+    std::function<void(const std::vector<std::wstring>&)> drag;
     std::map<std::wstring,Sample> samples;
     std::map<std::wstring,Signature> pending;
     std::vector<std::wstring> visible;
@@ -143,9 +143,10 @@ struct LibraryPanel::Impl {
     bool waveDragging=false;
     int sortColumn=6,hoverColumn=-1; bool ascending=true,building=false,shown=false,needsRebuild=false;
     int ticks=0; ULONGLONG searchChanged=0,lastRebuild=0;
-    POINT mouseDown{}; bool pressed=false;
+    POINT mouseDown{}; bool pressed=false,deferredClick=false;
+    std::wstring pressedPath;
 
-    Impl(HWND parent,HINSTANCE mod,std::wstring dir,std::function<void(const std::wstring&)> d)
+    Impl(HWND parent,HINSTANCE mod,std::wstring dir,std::function<void(const std::vector<std::wstring>&)> d)
         :instance(mod),folder(std::move(dir)),drag(std::move(d)) {
         bgBrush=CreateSolidBrush(theme::bg); fieldBrush=CreateSolidBrush(theme::field); panelBrush=CreateSolidBrush(theme::panel);
         normal=CreateFontW(-16,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
@@ -185,7 +186,7 @@ struct LibraryPanel::Impl {
         control(L"STATIC",tr(L"Search",L"Поиск"),SS_LEFT|SS_CENTERIMAGE,SearchLabel,small);
         control(L"EDIT",L"",WS_TABSTOP|ES_AUTOHSCROLL,Search,normal,WS_EX_CLIENTEDGE);
         SendMessageW(child(Search),EM_SETLIMITTEXT,256,0);
-        list=control(WC_LISTVIEWW,L"",WS_TABSTOP|LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS,List,normal);
+        list=control(WC_LISTVIEWW,L"",WS_TABSTOP|LVS_REPORT|LVS_SHOWSELALWAYS,List,normal);
         if(list) {
             ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);
             ListView_SetBkColor(list,theme::row); ListView_SetTextBkColor(list,theme::row); ListView_SetTextColor(list,theme::text);
@@ -214,7 +215,7 @@ struct LibraryPanel::Impl {
         control(L"STATIC",L"",SS_LEFT|SS_NOPREFIX,NotesEdit,normal);
         control(L"STATIC",L"",SS_LEFT|SS_NOPREFIX,DetailHint,small);
         control(L"STATIC",L"",SS_LEFT|SS_NOPREFIX,Footer,small);
-        footer(tr(L"Select a sample. Drag a row into FL Studio.",L"Выберите семпл. Перетащите строку в FL Studio."));
+        footer(tr(L"Select with Ctrl or Shift. Drag selected rows into FL Studio.",L"Выделяйте с Ctrl или Shift. Перетащите выбранные строки в FL Studio."));
         updateSortLabels();
         layout(); SetTimer(window,1,250,nullptr); SetTimer(window,2,30,nullptr);
     }
@@ -290,11 +291,22 @@ struct LibraryPanel::Impl {
     }
     std::wstring selectedPath() const {
         if(!list) return {};
-        int i=ListView_GetNextItem(list,-1,LVNI_SELECTED);
+        int i=ListView_GetNextItem(list,-1,LVNI_SELECTED|LVNI_FOCUSED);
+        if(i<0) i=ListView_GetNextItem(list,-1,LVNI_SELECTED);
         return i>=0 && static_cast<size_t>(i)<visible.size()?visible[i]:L"";
+    }
+    std::vector<std::wstring> selectedPaths() const {
+        std::vector<std::wstring> paths;
+        if(list) for(int i=ListView_GetNextItem(list,-1,LVNI_SELECTED);i>=0;i=ListView_GetNextItem(list,i,LVNI_SELECTED))
+            if(static_cast<size_t>(i)<visible.size()) paths.push_back(visible[i]);
+        return paths;
     }
     void updateCount() {
         std::wstring s=std::to_wstring(visible.size())+tr(L" of ",L" из ")+std::to_wstring(samples.size())+tr(L" samples",L" семплов");
+        if(list) {
+            int count=ListView_GetSelectedCount(list);
+            if(count>1) s+=std::wstring(tr(L"  •  Selected: ",L"  •  Выбрано: "))+std::to_wstring(count);
+        }
         if(!pending.empty()) s+=std::wstring(tr(L"  •  Analysing ",L"  •  Анализ "))+std::to_wstring(pending.size());
         set(Count,s);
     }
@@ -327,7 +339,7 @@ struct LibraryPanel::Impl {
             }
         }
         updateSortLabels(); updateCount(); fillDetails();
-        footer(tr(L"Select a sample. Drag a row into FL Studio.",L"Выберите семпл. Перетащите строку в FL Studio."));
+        footer(tr(L"Select with Ctrl or Shift. Drag selected rows into FL Studio.",L"Выделяйте с Ctrl или Shift. Перетащите выбранные строки в FL Studio."));
         RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);
     }
     void chooseSort(int col,bool toggle) {
@@ -368,25 +380,33 @@ struct LibraryPanel::Impl {
         if(auto h=child(Waveform)) InvalidateRect(h,nullptr,TRUE);
     }
     void selectActive() {
+        updateCount();
         auto next=selectedPath(); if(next==active) return;
         active=std::move(next); fillDetails();
     }
     void rebuild() {
         if(!list) return;
+        auto paths=selectedPaths();
+        std::set<std::wstring> selectedPathsSet(paths.begin(),paths.end());
         std::vector<std::wstring> next;
         for(const auto& kv:samples) if(matches(kv.second)) next.push_back(kv.first);
         std::stable_sort(next.begin(),next.end(),[&](const auto& a,const auto& b){return compare(samples.at(a),samples.at(b))<0;});
         int top=ListView_GetTopIndex(list);
         SendMessageW(list,WM_SETREDRAW,FALSE,0);
         building=true; visible=std::move(next); ListView_DeleteAllItems(list);
-        int selected=-1;
+        int selected=-1,firstSelected=-1;
         for(size_t i=0;i<visible.size();++i) {
             auto& s=samples.at(visible[i]); auto title=cell(s,0);
             LVITEMW item{}; item.mask=LVIF_TEXT; item.iItem=static_cast<int>(i); item.pszText=const_cast<wchar_t*>(title.c_str());
             int row=ListView_InsertItem(list,&item); if(row<0) continue;
             for(int col=1;col<7;++col) { auto value=cell(s,col); ListView_SetItemText(list,row,col,const_cast<wchar_t*>(value.c_str())); }
-            if(visible[i]==active) selected=row;
+            if(selectedPathsSet.count(visible[i])) {
+                ListView_SetItemState(list,row,LVIS_SELECTED,LVIS_SELECTED);
+                if(firstSelected<0) firstSelected=row;
+                if(visible[i]==active) selected=row;
+            }
         }
+        if(selected<0) selected=firstSelected;
         if(selected<0 && !visible.empty()) selected=0;
         if(selected>=0) ListView_SetItemState(list,selected,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
         if(top>0 && top<static_cast<int>(visible.size())) ListView_EnsureVisible(list,top,FALSE);
@@ -482,6 +502,9 @@ struct LibraryPanel::Impl {
         invalidateWave();
     }
     void deleteSample() {
+        if(list && ListView_GetSelectedCount(list)>1) {
+            footer(tr(L"Select one sample to delete.",L"Для удаления выберите один семпл.")); return;
+        }
         const auto path=selectedPath();
         auto it=samples.find(path);
         if(path.empty() || path!=active || it==samples.end()) return;
@@ -626,17 +649,48 @@ struct LibraryPanel::Impl {
         auto* self=reinterpret_cast<Impl*>(data);
         if(m==WM_NCDESTROY) { RemoveWindowSubclass(h,listProc,id); return DefSubclassProc(h,m,w,l); }
         if(!self) return DefSubclassProc(h,m,w,l);
+        if(m==WM_KEYDOWN && w=='A' && (GetKeyState(VK_CONTROL)&0x8000)) {
+            self->building=true;
+            ListView_SetItemState(h,-1,LVIS_SELECTED,LVIS_SELECTED);
+            self->building=false; self->selectActive(); return 0;
+        }
         if(m==WM_KEYDOWN && w==VK_DELETE) { self->deleteSample(); return 0; }
         if(m==WM_LBUTTONDOWN) {
             LVHITTESTINFO hit{}; hit.pt={GET_X_LPARAM(l),GET_Y_LPARAM(l)}; int index=ListView_HitTest(h,&hit);
-            auto result=DefSubclassProc(h,m,w,l); self->pressed=index>=0; self->mouseDown=hit.pt; return result;
+            self->deferredClick=false; self->pressedPath.clear();
+            if(index>=0 && static_cast<size_t>(index)<self->visible.size() &&
+               ListView_GetSelectedCount(h)>1 && (ListView_GetItemState(h,index,LVIS_SELECTED)&LVIS_SELECTED) &&
+               !(w&(MK_CONTROL|MK_SHIFT))) {
+                // Keep the group intact until we know whether this is a drag or a click.
+                SetFocus(h); SetCapture(h); self->pressed=true; self->deferredClick=true;
+                self->pressedPath=self->visible[index]; self->mouseDown=hit.pt; return 0;
+            }
+            auto result=DefSubclassProc(h,m,w,l);
+            self->pressed=index>=0 && (ListView_GetItemState(h,index,LVIS_SELECTED)&LVIS_SELECTED);
+            self->mouseDown=hit.pt; return result;
         }
-        if(m==WM_LBUTTONUP || m==WM_CAPTURECHANGED) self->pressed=false;
+        if(m==WM_LBUTTONUP && self->deferredClick) {
+            auto path=self->pressedPath;
+            self->pressed=false; self->deferredClick=false; self->pressedPath.clear();
+            if(GetCapture()==h) ReleaseCapture();
+            auto it=std::find(self->visible.begin(),self->visible.end(),path);
+            if(it!=self->visible.end()) {
+                int index=static_cast<int>(it-self->visible.begin());
+                ListView_SetItemState(h,-1,0,LVIS_SELECTED|LVIS_FOCUSED);
+                ListView_SetItemState(h,index,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+                self->selectActive();
+            }
+            return 0;
+        }
+        if(m==WM_LBUTTONUP || m==WM_CAPTURECHANGED) {
+            self->pressed=false; self->deferredClick=false; self->pressedPath.clear();
+        }
         if(m==WM_MOUSEMOVE && self->pressed && (w&MK_LBUTTON) &&
           (std::abs(GET_X_LPARAM(l)-self->mouseDown.x)>=GetSystemMetrics(SM_CXDRAG) ||
            std::abs(GET_Y_LPARAM(l)-self->mouseDown.y)>=GetSystemMetrics(SM_CYDRAG))) {
-            self->pressed=false; auto path=self->selectedPath();
-            if(!path.empty()) { self->stopPreview(); self->drag(path); } return 0;
+            self->pressed=false; self->deferredClick=false; self->pressedPath.clear();
+            auto paths=self->selectedPaths();
+            if(!paths.empty()) { self->stopPreview(); self->drag(paths); } return 0;
         }
         return DefSubclassProc(h,m,w,l);
     }
@@ -656,7 +710,7 @@ struct LibraryPanel::Impl {
             }
         } else if(n->code==LVN_ITEMCHANGED && !building) {
             auto* v=reinterpret_cast<NMLISTVIEW*>(n);
-            if((v->uChanged&LVIF_STATE) && (v->uNewState&LVIS_SELECTED)) selectActive();
+            if((v->uChanged&LVIF_STATE) && ((v->uOldState^v->uNewState)&(LVIS_SELECTED|LVIS_FOCUSED))) selectActive();
         } else if(n->code==NM_DBLCLK) play();
         return 0;
     }
@@ -740,7 +794,7 @@ struct LibraryPanel::Impl {
     }
 };
 
-LibraryPanel::LibraryPanel(HWND parent,HINSTANCE instance,const std::wstring& folder,std::function<void(const std::wstring&)> drag)
+LibraryPanel::LibraryPanel(HWND parent,HINSTANCE instance,const std::wstring& folder,std::function<void(const std::vector<std::wstring>&)> drag)
     :impl(std::make_unique<Impl>(parent,instance,folder,std::move(drag))) {}
 LibraryPanel::~LibraryPanel()=default;
 HWND LibraryPanel::handle() const { return impl->window; }
